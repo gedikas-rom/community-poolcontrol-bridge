@@ -24,9 +24,9 @@
 //              "pool/temp"      -> Node sends temperature data
 //              "pool/chemistry" -> Node sends chemistry data
 //              "pool/level"     -> Node sends fill level
-//              "getValues"      -> Node requests values from Poolcontrol
+//              "get-values"     -> Node requests values from Poolcontrol
 //                                 payload then contains which values are requested
-//                                 e.g. {"req":["water_temp","solar_temp"]}
+//                                 e.g. {"req":["water_temp","solar_temp"]} or empty ("") for all values
 //
 //   payload: JSON string with data or request parameters. Empty ("") is valid.
 //

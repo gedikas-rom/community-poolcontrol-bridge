@@ -119,6 +119,8 @@ static void handleUartInput() {
 // Setup / Loop
 void setup() {
     Serial.begin(115200);
+    delay(2000); // Wait for Serial to initialize
+    Serial.println("[BRIDGE] Starting ESP-NOW Bridge...");
     BRIDGE_SERIAL.begin(BRIDGE_BAUD, SERIAL_8N1, BRIDGE_RX_PIN, BRIDGE_TX_PIN);
 
     // AP mode: pins the Wi-Fi channel permanently to ESPNOW_CHANNEL
