@@ -20,6 +20,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_now.h>
+#include <ArduinoJson.h>
 #include "sensor_message.h"
 
 #define ESPNOW_CHANNEL  1
@@ -30,18 +31,72 @@
 #define BRIDGE_RX_PIN   16
 #define BRIDGE_TX_PIN   17
 
-// Helper function: register MAC as peer (idempotent)
-static void ensurePeer(const uint8_t *mac) {
-    if (!esp_now_is_peer_exist(mac)) {
-        esp_now_peer_info_t peer = {};
-        memcpy(peer.peer_addr, mac, 6);
-        peer.channel = ESPNOW_CHANNEL;
-        peer.encrypt = false;
-        if (esp_now_add_peer(&peer) != ESP_OK) {
-            Serial.printf("[BRIDGE] Failed to add peer: "
-                          "%02X:%02X:%02X:%02X:%02X:%02X\n",
-                          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+static const char *firmware = "0.1.0";
+static bool poolcontrolReady = false;
+static bool startupInfoSent = false;
+static unsigned long lastHelloMs = 0;
+static const unsigned long HELLO_INTERVAL_MS = 1500;
+
+static void sendUartControlMessage(const char *id, const char *payload = "") {
+    uart_message umsg = {};
+    uint8_t apMac[6] = {0};
+    WiFi.softAPmacAddress(apMac);
+    memcpy(umsg.mac, apMac, 6);
+
+    strncpy(umsg.msg.id, id, sizeof(umsg.msg.id) - 1);
+    strncpy(umsg.msg.payload, payload, sizeof(umsg.msg.payload) - 1);
+
+    BRIDGE_SERIAL.write((uint8_t *)&umsg, sizeof(uart_message));
+    BRIDGE_SERIAL.write('\n');
+}
+
+static void sendBridgeStartupInfo() {
+    JsonDocument doc;
+    doc["sensor"] = "bridge";
+    doc["firmware"] = firmware;
+
+    char payload[180] = {0};
+    serializeJson(doc, payload, sizeof(payload));
+    sendUartControlMessage("set-sensordata", payload);
+    Serial.printf("[BRIDGE] Startup info sent. firmware=%s\n", firmware);
+}
+
+static void sendBridgeHelloIfNeeded() {
+    if (poolcontrolReady) return;
+
+    const unsigned long now = millis();
+    if (lastHelloMs != 0 && (now - lastHelloMs < HELLO_INTERVAL_MS)) return;
+
+    lastHelloMs = now;
+    sendUartControlMessage("bridge/hello", "");
+    Serial.println("[BRIDGE] Sent handshake: bridge/hello");
+}
+
+// Helper function: register MAC as peer with correct Wi-Fi interface
+static void ensurePeer(const uint8_t *mac, wifi_interface_t ifidx = WIFI_IF_AP) {
+    esp_now_peer_info_t peer = {};
+    const bool exists = esp_now_is_peer_exist(mac);
+
+    if (exists && esp_now_get_peer(mac, &peer) == ESP_OK) {
+        if (peer.ifidx == ifidx && peer.channel == ESPNOW_CHANNEL) {
+            return;
         }
+
+        // Re-create peer when interface/channel changed.
+        esp_now_del_peer(mac);
+    }
+
+    memset(&peer, 0, sizeof(peer));
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = ESPNOW_CHANNEL;
+    peer.ifidx = ifidx;
+    peer.encrypt = false;
+
+    if (esp_now_add_peer(&peer) != ESP_OK) {
+        Serial.printf("[BRIDGE] Failed to add peer (if=%d): "
+                      "%02X:%02X:%02X:%02X:%02X:%02X\n",
+                      (int)ifidx,
+                      mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 }
 
@@ -55,7 +110,7 @@ void onDataReceived(const esp_now_recv_info_t *esp_now_info, const uint8_t *data
     }
 
     // Keep node as a peer so we can respond later
-    ensurePeer(mac);
+    ensurePeer(mac, WIFI_IF_AP);
 
     // Build uart_message: node MAC + received sensor_message
     uart_message umsg;
@@ -87,8 +142,24 @@ static void handleUartInput() {
                 umsg.msg.id[sizeof(umsg.msg.id) - 1]           = '\0';
                 umsg.msg.payload[sizeof(umsg.msg.payload) - 1] = '\0';
 
+                if (strcmp(umsg.msg.id, "bridge/ready") == 0) {
+                    poolcontrolReady = true;
+                    Serial.println("[BRIDGE] Handshake complete: bridge/ready");
+                    if (!startupInfoSent) {
+                        sendBridgeStartupInfo();
+                        startupInfoSent = true;
+                    }
+                    _rxLen = 0;
+                    continue;
+                }
+
+                Serial.printf("[BRIDGE] PC→Node  MAC=%02X:%02X:%02X:%02X:%02X:%02X"
+                              "  id='%s' payload='%s'\n",
+                              umsg.mac[0], umsg.mac[1], umsg.mac[2],
+                              umsg.mac[3], umsg.mac[4], umsg.mac[5],
+                              umsg.msg.id, umsg.msg.payload);
                 // Ensure target peer and send sensor_message via ESP-NOW
-                ensurePeer(umsg.mac);
+                ensurePeer(umsg.mac, WIFI_IF_AP);
                 esp_err_t result = esp_now_send(umsg.mac,
                                                 (uint8_t *)&umsg.msg,
                                                 sizeof(sensor_message));
@@ -99,6 +170,36 @@ static void handleUartInput() {
                               umsg.mac[3], umsg.mac[4], umsg.mac[5],
                               umsg.msg.id,
                               result == ESP_OK ? "OK" : "ERROR");
+                if (result != ESP_OK) {
+                    switch (result)
+                    {
+                    case ESP_ERR_ESPNOW_NOT_INIT:
+                        Serial.println("[BRIDGE] ESP-NOW not initialized");
+                        break;
+                    case ESP_ERR_ESPNOW_ARG:
+                        Serial.println("[BRIDGE] Invalid argument");
+                        break;
+                    case ESP_ERR_ESPNOW_INTERNAL:
+                        Serial.println("[BRIDGE] Internal error");
+                        break;
+                    case ESP_ERR_ESPNOW_NO_MEM:
+                        Serial.println("[BRIDGE] Out of memory");
+                        break;
+                    case ESP_ERR_ESPNOW_NOT_FOUND:
+                        Serial.println("[BRIDGE] Peer not found");
+                        break;
+                    case ESP_ERR_ESPNOW_IF:
+                        Serial.println("[BRIDGE] Current WiFi interface doesn't match that of peer");
+                        break;
+                    default:
+                        Serial.printf("[BRIDGE] Failed to send to node: "
+                                  "%02X:%02X:%02X:%02X:%02X:%02X\n",
+                                  umsg.mac[0], umsg.mac[1], umsg.mac[2],
+                                  umsg.mac[3], umsg.mac[4], umsg.mac[5]);
+
+                        break;
+                    }
+                }
             } else if (_rxLen > 0) {
                 Serial.printf("[BRIDGE] Invalid UART length: %d (expected %d)\n",
                               _rxLen, sizeof(uart_message));
@@ -137,8 +238,10 @@ void setup() {
     esp_now_register_recv_cb(onDataReceived);
     Serial.printf("[BRIDGE] Ready. uart_message=%d bytes, sensor_message=%d bytes\n",
                   sizeof(uart_message), sizeof(sensor_message));
+    sendBridgeHelloIfNeeded();
 }
 
 void loop() {
     handleUartInput();
+    sendBridgeHelloIfNeeded();
 }
