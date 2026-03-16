@@ -30,17 +30,47 @@
 #define BRIDGE_RX_PIN   16
 #define BRIDGE_TX_PIN   17
 
-static const char *firmware = "0.2.0";
+static const char *firmware = "0.2.1";
 static bool poolcontrolReady = false;
 static bool startupInfoSent = false;
 static unsigned long lastHelloMs = 0;
 static const unsigned long HELLO_INTERVAL_MS = 1500;
+
+static void ensurePeer(const uint8_t *mac, wifi_interface_t ifidx);
 
 static void getStaMac(uint8_t out[6]) {
     if (esp_wifi_get_mac(WIFI_IF_STA, out) != ESP_OK) {
         // Fallback for cores where esp_wifi_get_mac is not ready yet.
         WiFi.macAddress(out);
     }
+}
+
+static void formatMac(const uint8_t *mac, char *out, size_t outSize) {
+    snprintf(out, outSize, "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static void sendBridgeAnnounce(const uint8_t *dstMac) {
+    sensor_message msg = {};
+    strncpy(msg.id, "bridge/announce", sizeof(msg.id) - 1);
+
+    uint8_t staMac[6] = {0};
+    getStaMac(staMac);
+
+    char macStr[18] = {0};
+    formatMac(staMac, macStr, sizeof(macStr));
+
+    JsonDocument doc;
+    doc["mac"] = macStr;
+    doc["channel"] = ESPNOW_CHANNEL;
+    doc["firmware"] = firmware;
+    serializeJson(doc, msg.payload, sizeof(msg.payload));
+
+    ensurePeer(dstMac, WIFI_IF_STA);
+    esp_err_t result = esp_now_send(dstMac, (uint8_t *)&msg, sizeof(sensor_message));
+    Serial.printf("[BRIDGE] Sent announce to %02X:%02X:%02X:%02X:%02X:%02X result=%s\n",
+                  dstMac[0], dstMac[1], dstMac[2], dstMac[3], dstMac[4], dstMac[5],
+                  result == ESP_OK ? "OK" : "ERROR");
 }
 
 static void sendUartControlMessage(const char *id, const char *payload = "") {
@@ -112,6 +142,16 @@ void onDataReceived(const esp_now_recv_info_t *esp_now_info, const uint8_t *data
     
     if (len != sizeof(sensor_message)) {
         Serial.printf("[BRIDGE] Invalid ESP-NOW length: %d\n", len);
+        return;
+    }
+
+    sensor_message inMsg = {};
+    memcpy(&inMsg, data, sizeof(sensor_message));
+    inMsg.id[sizeof(inMsg.id) - 1] = '\0';
+    inMsg.payload[sizeof(inMsg.payload) - 1] = '\0';
+
+    if (strcmp(inMsg.id, "bridge/discover") == 0) {
+        sendBridgeAnnounce(mac);
         return;
     }
 
