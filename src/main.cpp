@@ -19,29 +19,35 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <esp_now.h>
 #include <ArduinoJson.h>
 #include "sensor_message.h"
 
 #define ESPNOW_CHANNEL  1
-#define AP_SSID         "ESPNOW-Bridge"
-
 #define BRIDGE_SERIAL   Serial1
 #define BRIDGE_BAUD     115200
 #define BRIDGE_RX_PIN   16
 #define BRIDGE_TX_PIN   17
 
-static const char *firmware = "0.1.0";
+static const char *firmware = "0.2.0";
 static bool poolcontrolReady = false;
 static bool startupInfoSent = false;
 static unsigned long lastHelloMs = 0;
 static const unsigned long HELLO_INTERVAL_MS = 1500;
 
+static void getStaMac(uint8_t out[6]) {
+    if (esp_wifi_get_mac(WIFI_IF_STA, out) != ESP_OK) {
+        // Fallback for cores where esp_wifi_get_mac is not ready yet.
+        WiFi.macAddress(out);
+    }
+}
+
 static void sendUartControlMessage(const char *id, const char *payload = "") {
     uart_message umsg = {};
-    uint8_t apMac[6] = {0};
-    WiFi.softAPmacAddress(apMac);
-    memcpy(umsg.mac, apMac, 6);
+    uint8_t staMac[6] = {0};
+    getStaMac(staMac);
+    memcpy(umsg.mac, staMac, 6);
 
     strncpy(umsg.msg.id, id, sizeof(umsg.msg.id) - 1);
     strncpy(umsg.msg.payload, payload, sizeof(umsg.msg.payload) - 1);
@@ -73,7 +79,7 @@ static void sendBridgeHelloIfNeeded() {
 }
 
 // Helper function: register MAC as peer with correct Wi-Fi interface
-static void ensurePeer(const uint8_t *mac, wifi_interface_t ifidx = WIFI_IF_AP) {
+static void ensurePeer(const uint8_t *mac, wifi_interface_t ifidx = WIFI_IF_STA) {
     esp_now_peer_info_t peer = {};
     const bool exists = esp_now_is_peer_exist(mac);
 
@@ -110,7 +116,7 @@ void onDataReceived(const esp_now_recv_info_t *esp_now_info, const uint8_t *data
     }
 
     // Keep node as a peer so we can respond later
-    ensurePeer(mac, WIFI_IF_AP);
+    ensurePeer(mac, WIFI_IF_STA);
 
     // Build uart_message: node MAC + received sensor_message
     uart_message umsg;
@@ -159,7 +165,7 @@ static void handleUartInput() {
                               umsg.mac[3], umsg.mac[4], umsg.mac[5],
                               umsg.msg.id, umsg.msg.payload);
                 // Ensure target peer and send sensor_message via ESP-NOW
-                ensurePeer(umsg.mac, WIFI_IF_AP);
+                ensurePeer(umsg.mac, WIFI_IF_STA);
                 esp_err_t result = esp_now_send(umsg.mac,
                                                 (uint8_t *)&umsg.msg,
                                                 sizeof(sensor_message));
@@ -224,11 +230,15 @@ void setup() {
     Serial.println("[BRIDGE] Starting ESP-NOW Bridge...");
     BRIDGE_SERIAL.begin(BRIDGE_BAUD, SERIAL_8N1, BRIDGE_RX_PIN, BRIDGE_TX_PIN);
 
-    // AP mode: pins the Wi-Fi channel permanently to ESPNOW_CHANNEL
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, nullptr, ESPNOW_CHANNEL);
-    Serial.printf("[BRIDGE] AP active  MAC=%s  Channel=%d\n",
-                  WiFi.softAPmacAddress().c_str(), ESPNOW_CHANNEL);
+    // STA mode: keep ESPNOW channel fixed and avoid AP visibility
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    esp_wifi_start();
+    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    uint8_t staMac[6] = {0};
+    getStaMac(staMac);
+    Serial.printf("[BRIDGE] STA ready  MAC=%02X:%02X:%02X:%02X:%02X:%02X  Channel=%d\n",
+                  staMac[0], staMac[1], staMac[2], staMac[3], staMac[4], staMac[5], ESPNOW_CHANNEL);
 
     if (esp_now_init() != ESP_OK) {
         Serial.println("[BRIDGE] esp_now_init() failed - restarting");
