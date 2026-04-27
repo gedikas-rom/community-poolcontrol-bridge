@@ -30,6 +30,12 @@
 #define BRIDGE_RX_PIN   16
 #define BRIDGE_TX_PIN   17
 
+// XIAO ESP32-C6 RF switch pins:
+// GPIO3  -> WiFi function enable (LOW = enabled)
+// GPIO14 -> antenna select (HIGH = external antenna, LOW = onboard antenna)
+static constexpr uint8_t XIAO_C6_WIFI_ENABLE_PIN = 3;
+static constexpr uint8_t XIAO_C6_WIFI_ANT_PIN    = 14;
+
 static const char *firmware = "0.2.1";
 static bool poolcontrolReady = false;
 static bool startupInfoSent = false;
@@ -269,6 +275,14 @@ void setup() {
     delay(2000); // Wait for Serial to initialize
     Serial.println("[BRIDGE] Starting ESP-NOW Bridge...");
     BRIDGE_SERIAL.begin(BRIDGE_BAUD, SERIAL_8N1, BRIDGE_RX_PIN, BRIDGE_TX_PIN);
+
+#if defined(ARDUINO_XIAO_ESP32C6)
+    pinMode(XIAO_C6_WIFI_ENABLE_PIN, OUTPUT);
+    digitalWrite(XIAO_C6_WIFI_ENABLE_PIN, LOW);
+    pinMode(XIAO_C6_WIFI_ANT_PIN, OUTPUT);
+    digitalWrite(XIAO_C6_WIFI_ANT_PIN, HIGH);
+    Serial.println("[BRIDGE] XIAO C6 antenna set to EXTERNAL");
+#endif
 
     // STA mode: keep ESPNOW channel fixed and avoid AP visibility
     WiFi.mode(WIFI_STA);
